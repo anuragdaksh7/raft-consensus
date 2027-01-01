@@ -7,6 +7,8 @@ type Raft struct {
 	vote    uint64
 	log     []Entry
 	votes   map[uint64]bool
+	next    map[uint64]uint64
+	match   map[uint64]uint64
 	role    Role
 	lead    uint64
 	ready   Ready
@@ -54,10 +56,10 @@ func (r *Raft) campaign() {
 	r.ready.HardState = &HardState{Term: r.term, VotedFor: r.vote}
 	for _, p := range r.cfg.Peers {
 		r.ready.Messages = append(r.ready.Messages, Message{
-			From: r.cfg.ID,
-			To:   p,
-			Type: RequestVote,
-			Term: r.term,
+			From:     r.cfg.ID,
+			To:       p,
+			Type:     RequestVote,
+			Term:     r.term,
 			LogIndex: r.lastIndex(),
 			LogTerm:  r.lastTerm(),
 		})
@@ -102,18 +104,30 @@ func (r *Raft) Step(m Message) {
 			}
 		}
 	case AppendEntries:
-		if m.Term == r.term {
-			r.role = Follower
-			r.lead = m.From
-			r.resetTimer()
-		}
-		r.ready.Messages = append(r.ready.Messages, Message{
+		reply := Message{
 			From:    r.cfg.ID,
 			To:      m.From,
 			Type:    AppendEntriesResponse,
 			Term:    r.term,
-			Success: m.Term == r.term,
-		})
+			Success: false,
+		}
+		if m.Term == r.term {
+			r.role = Follower
+			r.lead = m.From
+			r.resetTimer()
+			if m.LogIndex <= r.lastIndex() && r.termAt(m.LogIndex) == m.LogTerm {
+				for i, e := range m.Entries {
+					if e.Index > r.lastIndex() || r.termAt(e.Index) != e.Term {
+						r.log = append(r.log[:e.Index-1], m.Entries[i:]...)
+						r.ready.Entries = append(r.ready.Entries, m.Entries[i:]...)
+						break
+					}
+				}
+				reply.Success = true
+				reply.LogIndex = m.LogIndex + uint64(len(m.Entries))
+			}
+		}
+		r.ready.Messages = append(r.ready.Messages, reply)
 	}
 }
 
@@ -122,16 +136,32 @@ func (r *Raft) becomeLeader() {
 	r.lead = r.cfg.ID
 	r.elapsed = 0
 	r.votes = map[uint64]bool{}
+	r.next = map[uint64]uint64{}
+	r.match = map[uint64]uint64{}
+	for _, p := range r.cfg.Peers {
+		r.next[p] = r.lastIndex() + 1
+	}
 	r.heartbeat()
+}
+
+func (r *Raft) termAt(index uint64) uint64 {
+	if index == 0 {
+		return 0
+	}
+	return r.log[index-1].Term
 }
 
 func (r *Raft) heartbeat() {
 	for _, p := range r.cfg.Peers {
+		prev := r.next[p] - 1
 		r.ready.Messages = append(r.ready.Messages, Message{
-			From: r.cfg.ID,
-			To:   p,
-			Type: AppendEntries,
-			Term: r.term,
+			From:     r.cfg.ID,
+			To:       p,
+			Type:     AppendEntries,
+			Term:     r.term,
+			LogIndex: prev,
+			LogTerm:  r.termAt(prev),
+			Entries:  append([]Entry(nil), r.log[prev:]...),
 		})
 	}
 }
