@@ -14,6 +14,7 @@ type Raft struct {
 	ready   Ready
 	elapsed int
 	timeout int
+	commit  uint64
 }
 
 // New returns a follower restored from cfg.
@@ -118,16 +119,27 @@ func (r *Raft) Step(m Message) {
 			if m.LogIndex <= r.lastIndex() && r.termAt(m.LogIndex) == m.LogTerm {
 				for i, e := range m.Entries {
 					if e.Index > r.lastIndex() || r.termAt(e.Index) != e.Term {
-						r.log = append(r.log[:e.Index-1], m.Entries[i:]...)
-						r.ready.Entries = append(r.ready.Entries, m.Entries[i:]...)
+						r.appendEntries(m.Entries[i:]...)
 						break
 					}
 				}
 				reply.Success = true
 				reply.LogIndex = m.LogIndex + uint64(len(m.Entries))
+				r.advance(min(m.Commit, reply.LogIndex))
 			}
 		}
 		r.ready.Messages = append(r.ready.Messages, reply)
+	case AppendEntriesResponse:
+		if r.role == Leader && m.Term == r.term {
+			if m.Success {
+				// max: an older reply can arrive after a newer one
+				r.match[m.From] = max(r.match[m.From], m.LogIndex)
+				r.next[m.From] = r.match[m.From] + 1
+				r.maybeCommit()
+			} else if r.next[m.From] > 1 {
+				r.next[m.From]-- // step back until the logs agree
+			}
+		}
 	}
 }
 
@@ -141,7 +153,41 @@ func (r *Raft) becomeLeader() {
 	for _, p := range r.cfg.Peers {
 		r.next[p] = r.lastIndex() + 1
 	}
+	// An empty entry from this term lets earlier entries commit at once.
+	r.appendEntries(Entry{Index: r.lastIndex() + 1, Term: r.term})
 	r.heartbeat()
+}
+
+// appendEntries writes entries into the log at their indexes, dropping anything
+// already there and after, and queues them to be saved.
+func (r *Raft) appendEntries(entries ...Entry) {
+	from := entries[0].Index
+	r.log = append(r.log[:from-1], entries...)
+
+	// Entries queued since the last Ready may have just been replaced.
+	keep := 0
+	if pending := r.ready.Entries; len(pending) > 0 && from > pending[0].Index {
+		keep = int(from - pending[0].Index)
+	}
+	r.ready.Entries = append(r.ready.Entries[:keep], entries...)
+}
+
+func (r *Raft) maybeCommit() {
+	// Find the highest index above commit that a majority of the cluster has.
+	// Only entries from the current term are committed by counting replicas
+	// (Figure 8); earlier ones are committed along with them.
+	for n := r.lastIndex(); n > r.commit && r.termAt(n) == r.term; n-- {
+		count := 1 // the leader itself
+		for _, p := range r.cfg.Peers {
+			if r.match[p] >= n {
+				count++
+			}
+		}
+		if count > (len(r.cfg.Peers)+1)/2 {
+			r.advance(n)
+			return
+		}
+	}
 }
 
 func (r *Raft) termAt(index uint64) uint64 {
@@ -162,6 +208,7 @@ func (r *Raft) heartbeat() {
 			LogIndex: prev,
 			LogTerm:  r.termAt(prev),
 			Entries:  append([]Entry(nil), r.log[prev:]...),
+			Commit:   r.commit,
 		})
 	}
 }
@@ -187,9 +234,16 @@ func (r *Raft) Ready() Ready {
 	return rd
 }
 
+func (r *Raft) advance(to uint64) {
+	for r.commit < to {
+		r.commit++
+		r.ready.Committed = append(r.ready.Committed, r.log[r.commit-1])
+	}
+}
+
 // Status reports the node's current state.
 func (r *Raft) Status() Status {
-	return Status{ID: r.cfg.ID, Role: r.role, Term: r.term, Leader: r.lead}
+	return Status{ID: r.cfg.ID, Role: r.role, Term: r.term, Leader: r.lead, Commit: r.commit}
 }
 
 func (r *Raft) resetTimer() {

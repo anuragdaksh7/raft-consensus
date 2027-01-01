@@ -210,3 +210,36 @@ func TestReplicationOnUnreliableNetwork(t *testing.T) {
 		allApplied(t, c, seed, want...)
 	}
 }
+
+func TestNewLeaderCommitsOldEntriesWithoutProposal(t *testing.T) {
+	r := node(1, 1) // one uncommitted entry from term 1
+	for r.Status().Role != raft.Candidate {
+		r.Tick()
+	}
+	term := r.Status().Term
+	r.Step(raft.Message{Type: raft.RequestVoteResponse, From: 2, To: 1, Term: term, Success: true})
+	r.Step(raft.Message{Type: raft.AppendEntriesResponse, From: 2, To: 1,
+		Term: term, Success: true, LogIndex: 2})
+	if c := r.Status().Commit; c != 2 {
+		t.Fatalf("commit = %d, want 2", c)
+	}
+}
+
+func TestReadyEntriesAfterRewrite(t *testing.T) {
+	r := node(1)
+	send := func(term, prev, prevTerm uint64, entries ...raft.Entry) {
+		r.Step(raft.Message{Type: raft.AppendEntries, From: 2, To: 1, Term: term,
+			LogIndex: prev, LogTerm: prevTerm, Entries: entries})
+	}
+	// Two messages before Ready; the second rewrites index 2.
+	send(1, 0, 0, raft.Entry{Index: 1, Term: 1}, raft.Entry{Index: 2, Term: 1})
+	send(2, 1, 1, raft.Entry{Index: 2, Term: 2})
+
+	var got [][2]uint64
+	for _, e := range r.Ready().Entries {
+		got = append(got, [2]uint64{e.Index, e.Term})
+	}
+	if want := [][2]uint64{{1, 1}, {2, 2}}; !slices.Equal(got, want) {
+		t.Fatalf("entries to save (index, term) = %v, want %v", got, want)
+	}
+}
