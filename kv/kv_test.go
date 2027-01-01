@@ -59,3 +59,23 @@ func TestConcurrentUse(t *testing.T) {
 	}
 	<-done
 }
+
+func TestSnapshotRestore(t *testing.T) {
+	from := New()
+	apply(t, from, Command{Op: Put, Key: "a", Value: "x"})
+	data, err := from.Snapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	to := New()
+	apply(t, to, Command{Op: Put, Key: "stale", Value: "y"})
+	if err := to.Restore(data); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := to.Get("a"); v != "x" {
+		t.Fatalf("a = %q", v)
+	}
+	if _, ok := to.Get("stale"); ok {
+		t.Fatal("Restore kept an old key")
+	}
+}

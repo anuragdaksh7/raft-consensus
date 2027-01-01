@@ -243,3 +243,71 @@ func TestReadyEntriesAfterRewrite(t *testing.T) {
 		t.Fatalf("entries to save (index, term) = %v, want %v", got, want)
 	}
 }
+
+func TestSnapshotsOnUnreliableNetwork(t *testing.T) {
+	for seed := range uint64(seeds) {
+		c := cluster(5, seed)
+		c.DropRate, c.MaxDelay, c.SnapshotEvery = 0.2, 5, 5
+		for round := range 20 {
+			id := c.IDs[(int(seed)+round)%len(c.IDs)]
+			if round%2 == 0 {
+				c.Crash(id)
+			} else {
+				c.Isolate(id)
+			}
+			for i := range 10 {
+				for _, to := range c.IDs {
+					c.Propose(to, fmt.Sprintf("%d-%d-%d", round, i, to))
+				}
+				run(t, c, 5)
+			}
+			c.Restart(id)
+			c.Heal()
+		}
+		c.DropRate, c.MaxDelay = 0, 1
+		run(t, c, 300)
+		propose(t, c, oneLeader(t, c, seed).ID, "final")
+		run(t, c, 100)
+		want := c.Applied(c.IDs[0])
+		if len(want) == 0 || want[len(want)-1] != "final" {
+			t.Fatalf("seed %d: final command not applied: %v", seed, want)
+		}
+		allApplied(t, c, seed, want...)
+	}
+}
+
+func TestFarBehindFollowerGetsSnapshot(t *testing.T) {
+	for seed := range uint64(seeds) {
+		c := cluster(5, seed)
+		c.SnapshotEvery = 5
+		run(t, c, 200)
+		leader := oneLeader(t, c, seed).ID
+		slow := leader%5 + 1
+		c.Crash(slow)
+		var want []string
+		for i := range 30 {
+			want = append(want, fmt.Sprint(i))
+			propose(t, c, leader, want[i])
+			run(t, c, 3)
+		}
+		c.Restart(slow)
+		run(t, c, 200)
+		allApplied(t, c, seed, want...)
+	}
+}
+
+func TestOldAppendAfterCompaction(t *testing.T) {
+	r := node(1)
+	entries := []raft.Entry{{Index: 1, Term: 1}, {Index: 2, Term: 1}, {Index: 3, Term: 1}}
+	msg := raft.Message{Type: raft.AppendEntries, From: 2, To: 1, Term: 1, Entries: entries, Commit: 2}
+	r.Step(msg)
+	r.Ready()
+	r.Compact(2, nil)
+	r.Ready()
+
+	r.Step(msg) // a delayed duplicate, now partly covered by the snapshot
+	rd := r.Ready()
+	if len(rd.Entries) != 0 || len(rd.Messages) != 1 || !rd.Messages[0].Success || rd.Messages[0].LogIndex != 3 {
+		t.Fatalf("unexpected response: %+v", rd)
+	}
+}

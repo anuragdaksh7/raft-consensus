@@ -22,6 +22,7 @@ const (
 	defaultTick    = 50 * time.Millisecond
 	electionTicks  = 10
 	heartbeatTicks = 1
+	defaultEvery   = 1000
 )
 
 // ErrStopped is returned once the server is closed or has failed.
@@ -40,6 +41,10 @@ type Config struct {
 	Peers  map[uint64]string // the other nodes' Raft addresses
 	Dir    string            // where this node keeps its log
 	Tick   time.Duration     // zero means 50ms
+
+	// SnapshotEvery is how many entries to apply between snapshots. Zero
+	// means 1000.
+	SnapshotEvery uint64
 }
 
 type proposal struct {
@@ -59,6 +64,8 @@ type Server struct {
 	proposals chan proposal
 	cancels   chan string
 	waiting   map[string]chan error // used only by the run goroutine
+	applied   uint64                // used only by the run goroutine
+	snapshot  uint64                // index of the last snapshot; run goroutine only
 
 	stop     chan struct{} // closed to ask run to exit
 	done     chan struct{} // closed when run has exited
@@ -75,12 +82,24 @@ func Start(cfg Config) (*Server, error) {
 	if cfg.Tick == 0 {
 		cfg.Tick = defaultTick
 	}
+	if cfg.SnapshotEvery == 0 {
+		cfg.SnapshotEvery = defaultEvery
+	}
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
 	disk, hard, log, err := storage.Open(cfg.Dir)
 	if err != nil {
 		return nil, err
+	}
+
+	snap := disk.Snapshot()
+	store := kv.New()
+	if snap.Index > 0 {
+		if err := store.Restore(snap.Data); err != nil {
+			disk.Close()
+			return nil, fmt.Errorf("server: restore snapshot: %w", err)
+		}
 	}
 
 	var peers []uint64
@@ -97,9 +116,12 @@ func Start(cfg Config) (*Server, error) {
 			HeartbeatTicks: heartbeatTicks,
 			Rand:           rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
 			HardState:      hard,
+			Snapshot:       snap,
 			Log:            log,
 		}),
-		store:     kv.New(),
+		store:     store,
+		applied:   snap.Index,
+		snapshot:  snap.Index,
 		inbox:     make(chan raft.Message, 256),
 		proposals: make(chan proposal),
 		cancels:   make(chan string),
@@ -154,7 +176,11 @@ func (s *Server) run() {
 		case id := <-s.cancels:
 			delete(s.waiting, id)
 		}
-		if err := s.handleReady(); err != nil {
+		err := s.handleReady()
+		if err == nil {
+			err = s.maybeSnapshot()
+		}
+		if err != nil {
 			// After a failed save the log may hold a partial record, and
 			// carrying on could break Raft's promises. Stop.
 			s.mu.Lock()
@@ -170,11 +196,23 @@ func (s *Server) run() {
 // sent until the state it depends on is on disk.
 func (s *Server) handleReady() error {
 	rd := s.raft.Ready()
+	if rd.Snapshot != nil {
+		if err := s.disk.SaveSnapshot(*rd.Snapshot); err != nil {
+			return fmt.Errorf("server: save snapshot: %w", err)
+		}
+	}
 	if err := s.disk.Save(rd.HardState, rd.Entries); err != nil {
 		return fmt.Errorf("server: save: %w", err)
 	}
 	for _, m := range rd.Messages {
 		s.net.Send(m)
+	}
+	// A snapshot from the leader is ahead of the store.
+	if snap := rd.Snapshot; snap != nil && snap.Index > s.applied {
+		if err := s.store.Restore(snap.Data); err != nil {
+			return fmt.Errorf("server: restore snapshot: %w", err)
+		}
+		s.applied, s.snapshot = snap.Index, snap.Index
 	}
 	for _, e := range rd.Committed {
 		c, err := s.store.Apply(e.Command)
@@ -185,11 +223,26 @@ func (s *Server) handleReady() error {
 			delete(s.waiting, c.ID)
 			result <- nil
 		}
+		s.applied = e.Index
 	}
 	s.mu.Lock()
 	s.status = s.raft.Status()
 	s.mu.Unlock()
 	return nil
+}
+
+// maybeSnapshot compacts the log once enough entries have been applied.
+func (s *Server) maybeSnapshot() error {
+	if s.applied-s.snapshot < s.cfg.SnapshotEvery {
+		return nil
+	}
+	data, err := s.store.Snapshot()
+	if err != nil {
+		return fmt.Errorf("server: snapshot: %w", err)
+	}
+	s.raft.Compact(s.applied, data)
+	s.snapshot = s.applied
+	return s.handleReady()
 }
 
 // Do replicates a command and returns once this node has applied it. It sets

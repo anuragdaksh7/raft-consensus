@@ -4,6 +4,7 @@ package sim
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -15,6 +16,7 @@ import (
 type Node interface {
 	Tick()
 	Propose(command []byte) bool
+	Compact(index uint64, data []byte)
 	Step(raft.Message)
 	Ready() raft.Ready
 	Status() raft.Status
@@ -25,7 +27,8 @@ type Factory func(raft.Config) Node
 
 type disk struct {
 	hard raft.HardState
-	log  []raft.Entry
+	snap raft.Snapshot
+	log  []raft.Entry // entries after snap.Index
 }
 
 type envelope struct {
@@ -38,6 +41,8 @@ type Cluster struct {
 	DropRate float64
 	// MaxDelay is the longest delivery time in ticks; above 1 reorders messages.
 	MaxDelay int
+	// SnapshotEvery makes nodes compact after applying this many new entries.
+	SnapshotEvery int
 
 	IDs     []uint64
 	factory Factory
@@ -54,6 +59,7 @@ type Cluster struct {
 
 	applied   map[uint64][]raft.Entry // per node, since its last boot
 	committed map[uint64]raft.Entry   // index -> what was first applied there
+	compacted map[uint64]uint64       // index each node last compacted at
 }
 
 // New starts a cluster of size nodes with IDs 1..size.
@@ -71,6 +77,7 @@ func New(size int, seed uint64, factory Factory) *Cluster {
 
 		applied:   map[uint64][]raft.Entry{},
 		committed: map[uint64]raft.Entry{},
+		compacted: map[uint64]uint64{},
 	}
 	for id := uint64(1); id <= uint64(size); id++ {
 		c.IDs = append(c.IDs, id)
@@ -94,8 +101,10 @@ func (c *Cluster) Restart(id uint64) {
 		}
 	}
 	c.boots[id]++
-	c.applied[id] = nil // a restarted node applies its log again
 	d := c.disks[id]
+	c.applied[id] = nil
+	c.compacted[id] = d.snap.Index
+	c.restore(id, d.snap)
 	c.nodes[id] = c.factory(raft.Config{
 		ID:             id,
 		Peers:          peers,
@@ -103,6 +112,7 @@ func (c *Cluster) Restart(id uint64) {
 		HeartbeatTicks: 1,
 		Rand:           rand.New(rand.NewPCG(c.seed, id<<32|c.boots[id])),
 		HardState:      d.hard,
+		Snapshot:       d.snap,
 		Log:            append([]raft.Entry(nil), d.log...),
 	})
 }
@@ -121,8 +131,8 @@ func (c *Cluster) Propose(id uint64, command string) bool {
 	return ok
 }
 
-// Applied returns the commands a node has applied since its last boot, leaving
-// out empty entries such as a new leader's no-op.
+// Applied returns the commands in a node's state machine, leaving out empty
+// entries such as a new leader's no-op.
 func (c *Cluster) Applied(id uint64) []string {
 	var out []string
 	for _, e := range c.applied[id] {
@@ -157,6 +167,36 @@ func (c *Cluster) apply(id uint64, entries []raft.Entry) {
 		}
 		c.applied[id] = append(c.applied[id], e)
 	}
+}
+
+// restore replaces a node's state machine with a snapshot, if it is newer.
+func (c *Cluster) restore(id uint64, s raft.Snapshot) {
+	if s.Index <= uint64(len(c.applied[id])) {
+		return
+	}
+	var entries []raft.Entry
+	if err := json.Unmarshal(s.Data, &entries); err != nil {
+		c.fail("node %d: bad snapshot: %v", id, err)
+		return
+	}
+	c.applied[id] = nil
+	c.apply(id, entries)
+}
+
+// compact snapshots a node's state machine once enough has been applied.
+func (c *Cluster) compact(id uint64) {
+	n := uint64(len(c.applied[id]))
+	if c.SnapshotEvery == 0 || n < c.compacted[id]+uint64(c.SnapshotEvery) {
+		return
+	}
+	data, err := json.Marshal(c.applied[id])
+	if err != nil {
+		c.fail("node %d: %v", id, err)
+		return
+	}
+	c.compacted[id] = n
+	c.nodes[id].Compact(n, data)
+	c.collect(id)
 }
 
 // Isolate cuts a node off from all others, in both directions.
@@ -202,16 +242,26 @@ func (c *Cluster) Run(ticks int) error {
 func (c *Cluster) collect(id uint64) {
 	n, d := c.nodes[id], c.disks[id]
 	rd := n.Ready()
+	if s := rd.Snapshot; s != nil {
+		var rest []raft.Entry
+		if i := int(s.Index) - int(d.snap.Index); i > 0 && i <= len(d.log) && d.log[i-1].Term == s.Term {
+			rest = slices.Clone(d.log[i:])
+		}
+		d.snap, d.log = *s, rest
+	}
 	if rd.HardState != nil {
 		d.hard = *rd.HardState
 	}
 	if len(rd.Entries) > 0 {
-		keep := int(rd.Entries[0].Index) - 1
+		keep := int(rd.Entries[0].Index) - int(d.snap.Index) - 1
 		if keep < 0 || keep > len(d.log) {
 			c.fail("node %d saved index %d after a log of %d", id, keep+1, len(d.log))
 			return
 		}
 		d.log = append(d.log[:keep:keep], rd.Entries...)
+	}
+	if rd.Snapshot != nil {
+		c.restore(id, *rd.Snapshot)
 	}
 	c.apply(id, rd.Committed)
 	for _, m := range rd.Messages {
@@ -223,14 +273,13 @@ func (c *Cluster) collect(id uint64) {
 		c.queue = append(c.queue, envelope{at: c.now + delay, msg: m})
 	}
 
-	s := n.Status()
-	if s.Role != raft.Leader {
-		return
+	if s := n.Status(); s.Role == raft.Leader {
+		if other, ok := c.leaders[s.Term]; ok && other != id {
+			c.fail("nodes %d and %d both lead term %d", other, id, s.Term)
+		}
+		c.leaders[s.Term] = id
 	}
-	if other, ok := c.leaders[s.Term]; ok && other != id {
-		c.fail("nodes %d and %d both lead term %d", other, id, s.Term)
-	}
-	c.leaders[s.Term] = id
+	c.compact(id)
 }
 
 // Leaders returns the connected, running nodes that believe they lead.

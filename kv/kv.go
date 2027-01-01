@@ -1,3 +1,4 @@
+// Package kv is the replicated key-value state machine.
 package kv
 
 import (
@@ -62,6 +63,25 @@ func (s *Store) Apply(data []byte) (Command, error) {
 		return Command{}, fmt.Errorf("kv: unknown op %q", c.Op)
 	}
 	return c, nil
+}
+
+// Snapshot encodes the whole store.
+func (s *Store) Snapshot() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return json.Marshal(s.data)
+}
+
+// Restore replaces the contents with a snapshot.
+func (s *Store) Restore(snapshot []byte) error {
+	data := map[string]string{}
+	if err := json.Unmarshal(snapshot, &data); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data = data
+	return nil
 }
 
 // Get reads a key.

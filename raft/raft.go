@@ -5,7 +5,9 @@ type Raft struct {
 	cfg     Config
 	term    uint64
 	vote    uint64
-	log     []Entry
+	log     []Entry        // entries after snap.Index
+	snap    Snapshot       // zero until the first compaction
+	resend  map[uint64]int // heartbeats to wait before sending a snapshot again
 	votes   map[uint64]bool
 	next    map[uint64]uint64
 	match   map[uint64]uint64
@@ -20,11 +22,13 @@ type Raft struct {
 // New returns a follower restored from cfg.
 func New(cfg Config) *Raft {
 	r := &Raft{
-		cfg:  cfg,
-		term: cfg.HardState.Term,
-		vote: cfg.HardState.VotedFor,
-		log:  append([]Entry(nil), cfg.Log...),
-		role: Follower,
+		cfg:    cfg,
+		snap:   cfg.Snapshot,
+		commit: cfg.Snapshot.Index,
+		term:   cfg.HardState.Term,
+		vote:   cfg.HardState.VotedFor,
+		log:    append([]Entry(nil), cfg.Log...),
+		role:   Follower,
 	}
 	r.resetTimer()
 	return r
@@ -32,16 +36,14 @@ func New(cfg Config) *Raft {
 
 // Tick advances logical time by one step.
 func (r *Raft) Tick() {
-	// leaders send heartbeats every HeartbeatTicks.
+	r.elapsed++
 	if r.role == Leader {
-		r.elapsed++
 		if r.elapsed >= r.cfg.HeartbeatTicks {
 			r.heartbeat()
 			r.elapsed = 0
 		}
 		return
 	}
-	r.elapsed++
 	if r.elapsed >= r.timeout {
 		r.campaign()
 	}
@@ -104,6 +106,17 @@ func (r *Raft) Step(m Message) {
 				r.becomeLeader()
 			}
 		}
+	case InstallSnapshot:
+		reply := Message{From: r.cfg.ID, To: m.From, Type: AppendEntriesResponse, Term: r.term}
+		if m.Term == r.term {
+			r.role = Follower
+			r.lead = m.From
+			r.resetTimer()
+			r.install(*m.Snapshot)
+			reply.Success = true
+			reply.LogIndex = m.Snapshot.Index
+		}
+		r.ready.Messages = append(r.ready.Messages, reply)
 	case AppendEntries:
 		reply := Message{
 			From:    r.cfg.ID,
@@ -116,6 +129,12 @@ func (r *Raft) Step(m Message) {
 			r.role = Follower
 			r.lead = m.From
 			r.resetTimer()
+			// Entries covered by the snapshot are committed, so they match.
+			if m.LogIndex < r.snap.Index {
+				skip := min(r.snap.Index-m.LogIndex, uint64(len(m.Entries)))
+				m.Entries = m.Entries[skip:]
+				m.LogIndex, m.LogTerm = r.snap.Index, r.snap.Term
+			}
 			if m.LogIndex <= r.lastIndex() && r.termAt(m.LogIndex) == m.LogTerm {
 				for i, e := range m.Entries {
 					if e.Index > r.lastIndex() || r.termAt(e.Index) != e.Term {
@@ -136,7 +155,7 @@ func (r *Raft) Step(m Message) {
 				r.match[m.From] = max(r.match[m.From], m.LogIndex)
 				r.next[m.From] = r.match[m.From] + 1
 				r.maybeCommit()
-			} else if r.next[m.From] > 1 {
+			} else if r.next[m.From] > r.match[m.From]+1 {
 				r.next[m.From]-- // step back until the logs agree
 			}
 		}
@@ -150,6 +169,7 @@ func (r *Raft) becomeLeader() {
 	r.votes = map[uint64]bool{}
 	r.next = map[uint64]uint64{}
 	r.match = map[uint64]uint64{}
+	r.resend = map[uint64]int{}
 	for _, p := range r.cfg.Peers {
 		r.next[p] = r.lastIndex() + 1
 	}
@@ -158,11 +178,22 @@ func (r *Raft) becomeLeader() {
 	r.heartbeat()
 }
 
+// Propose asks the leader to add a command to the log. It returns false if this
+// node is not the leader. True does not mean committed: watch Ready.Committed.
+func (r *Raft) Propose(command []byte) bool {
+	if r.role != Leader {
+		return false
+	}
+	r.appendEntries(Entry{Index: r.lastIndex() + 1, Term: r.term, Command: command})
+	r.heartbeat()
+	return true
+}
+
 // appendEntries writes entries into the log at their indexes, dropping anything
 // already there and after, and queues them to be saved.
 func (r *Raft) appendEntries(entries ...Entry) {
 	from := entries[0].Index
-	r.log = append(r.log[:from-1], entries...)
+	r.log = append(r.log[:from-r.snap.Index-1], entries...)
 
 	// Entries queued since the last Ready may have just been replaced.
 	keep := 0
@@ -191,15 +222,29 @@ func (r *Raft) maybeCommit() {
 }
 
 func (r *Raft) termAt(index uint64) uint64 {
-	if index == 0 {
-		return 0
+	if index == r.snap.Index {
+		return r.snap.Term
 	}
-	return r.log[index-1].Term
+	return r.log[index-r.snap.Index-1].Term
 }
 
 func (r *Raft) heartbeat() {
 	for _, p := range r.cfg.Peers {
 		prev := r.next[p] - 1
+		if prev < r.snap.Index {
+			// The entries this peer needs are gone: send the snapshot, but
+			// not on every heartbeat, since it can be large.
+			if r.resend[p] == 0 {
+				r.resend[p] = r.cfg.ElectionTicks / 2
+				snap := r.snap
+				r.ready.Messages = append(r.ready.Messages, Message{
+					From: r.cfg.ID, To: p, Type: InstallSnapshot, Term: r.term, Snapshot: &snap,
+				})
+				continue
+			}
+			r.resend[p]--
+			prev = r.snap.Index // an empty heartbeat keeps the peer following
+		}
 		r.ready.Messages = append(r.ready.Messages, Message{
 			From:     r.cfg.ID,
 			To:       p,
@@ -207,24 +252,18 @@ func (r *Raft) heartbeat() {
 			Term:     r.term,
 			LogIndex: prev,
 			LogTerm:  r.termAt(prev),
-			Entries:  append([]Entry(nil), r.log[prev:]...),
+			Entries:  append([]Entry(nil), r.log[prev-r.snap.Index:]...),
 			Commit:   r.commit,
 		})
 	}
 }
 
 func (r *Raft) lastIndex() uint64 {
-	if len(r.log) == 0 {
-		return 0
-	}
-	return r.log[len(r.log)-1].Index
+	return r.snap.Index + uint64(len(r.log))
 }
 
 func (r *Raft) lastTerm() uint64 {
-	if len(r.log) == 0 {
-		return 0
-	}
-	return r.log[len(r.log)-1].Term
+	return r.termAt(r.lastIndex())
 }
 
 // Ready returns and clears the pending work.
@@ -237,7 +276,7 @@ func (r *Raft) Ready() Ready {
 func (r *Raft) advance(to uint64) {
 	for r.commit < to {
 		r.commit++
-		r.ready.Committed = append(r.ready.Committed, r.log[r.commit-1])
+		r.ready.Committed = append(r.ready.Committed, r.log[r.commit-r.snap.Index-1])
 	}
 }
 

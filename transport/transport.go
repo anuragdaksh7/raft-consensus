@@ -1,3 +1,4 @@
+// Package transport carries Raft messages over TCP.
 package transport
 
 import (

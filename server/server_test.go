@@ -17,11 +17,14 @@ type cluster struct {
 	addrs map[uint64]string
 	dirs  map[uint64]string
 	nodes map[uint64]*Server // missing while down
+	every uint64             // Config.SnapshotEvery
 }
 
-func newCluster(t *testing.T) *cluster {
+func newCluster(t *testing.T) *cluster { return newClusterEvery(t, 0) }
+
+func newClusterEvery(t *testing.T, every uint64) *cluster {
 	t.Helper()
-	c := &cluster{t: t, addrs: map[uint64]string{}, dirs: map[uint64]string{}, nodes: map[uint64]*Server{}}
+	c := &cluster{t: t, addrs: map[uint64]string{}, dirs: map[uint64]string{}, nodes: map[uint64]*Server{}, every: every}
 	for id := uint64(1); id <= 3; id++ {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -50,7 +53,8 @@ func (c *cluster) start(id uint64) {
 			peers[p] = addr
 		}
 	}
-	s, err := Start(Config{ID: id, Listen: c.addrs[id], Peers: peers, Dir: c.dirs[id], Tick: 10 * time.Millisecond})
+	s, err := Start(Config{ID: id, Listen: c.addrs[id], Peers: peers, Dir: c.dirs[id],
+		Tick: 10 * time.Millisecond, SnapshotEvery: c.every})
 	if err != nil {
 		c.t.Fatal(err)
 	}
@@ -166,4 +170,27 @@ func TestNoWriteWithoutMajority(t *testing.T) {
 	if v, _ := c.nodes[leader].Get("a"); v != "1" {
 		t.Fatalf("uncommitted write is visible: a=%q", v)
 	}
+}
+
+func TestFarBehindNodeCatchesUpFromSnapshot(t *testing.T) {
+	c := newClusterEvery(t, 5)
+	c.put("a", "1")
+	slow := c.leader()%3 + 1
+	c.kill(slow)
+	for i := range 20 {
+		c.put(fmt.Sprint("k", i), "v")
+	}
+	c.start(slow)
+	c.everyNodeHas("a", "1")
+	c.everyNodeHas("k19", "v")
+
+	// Snapshots must survive a restart of the whole cluster.
+	for id := uint64(1); id <= 3; id++ {
+		c.kill(id)
+	}
+	for id := uint64(1); id <= 3; id++ {
+		c.start(id)
+	}
+	c.everyNodeHas("a", "1")
+	c.everyNodeHas("k0", "v")
 }

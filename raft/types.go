@@ -25,6 +25,7 @@ const (
 	RequestVoteResponse
 	AppendEntries
 	AppendEntriesResponse
+	InstallSnapshot // answered with AppendEntriesResponse
 )
 
 // Entry is one log record. The first real entry has Index 1.
@@ -49,8 +50,17 @@ type Message struct {
 	Entries []Entry
 	Commit  uint64
 
+	Snapshot *Snapshot // InstallSnapshot only
+
 	// Success means "vote granted" or "entries accepted".
 	Success bool
+}
+
+// Snapshot is the state machine after applying the log up to Index. It stands
+// in for the entries up to there.
+type Snapshot struct {
+	Index, Term uint64
+	Data        []byte
 }
 
 // HardState must survive a crash.
@@ -60,8 +70,11 @@ type HardState struct {
 }
 
 // Ready is the work produced since the previous call to Ready. The caller must
-// save HardState and Entries durably BEFORE sending Messages.
+// save Snapshot, HardState and Entries durably, in that order, BEFORE sending
+// Messages. A Snapshot newer than the state machine must be restored before
+// applying Committed.
 type Ready struct {
+	Snapshot  *Snapshot  // nil if unchanged
 	HardState *HardState // nil if unchanged
 	Entries   []Entry    // replaces the saved log from Entries[0].Index onward
 	Messages  []Message
@@ -91,5 +104,6 @@ type Config struct {
 
 	// State restored after a restart; zero values on first boot.
 	HardState HardState
-	Log       []Entry
+	Snapshot  Snapshot
+	Log       []Entry // the entries after Snapshot.Index
 }
