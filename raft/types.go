@@ -42,6 +42,8 @@ type Message struct {
 
 	// RequestVote: the candidate's last log entry.
 	// AppendEntries: the entry just before Entries.
+	// AppendEntriesResponse, on success: LogIndex is the last index now known
+	// to match the leader's log.
 	LogIndex, LogTerm uint64
 
 	Entries []Entry

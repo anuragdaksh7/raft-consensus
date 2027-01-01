@@ -3,8 +3,10 @@
 package sim
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 
 	"raft/raft"
 )
@@ -12,6 +14,7 @@ import (
 // Node is what the simulator drives. *raft.Raft implements it.
 type Node interface {
 	Tick()
+	Propose(command []byte) bool
 	Step(raft.Message)
 	Ready() raft.Ready
 	Status() raft.Status
@@ -48,6 +51,9 @@ type Cluster struct {
 	queue   []envelope
 	leaders map[uint64]uint64 // term -> the leader seen in it
 	err     error
+
+	applied   map[uint64][]raft.Entry // per node, since its last boot
+	committed map[uint64]raft.Entry   // index -> what was first applied there
 }
 
 // New starts a cluster of size nodes with IDs 1..size.
@@ -62,6 +68,9 @@ func New(size int, seed uint64, factory Factory) *Cluster {
 		boots:    map[uint64]uint64{},
 		cut:      map[uint64]bool{},
 		leaders:  map[uint64]uint64{},
+
+		applied:   map[uint64][]raft.Entry{},
+		committed: map[uint64]raft.Entry{},
 	}
 	for id := uint64(1); id <= uint64(size); id++ {
 		c.IDs = append(c.IDs, id)
@@ -85,6 +94,7 @@ func (c *Cluster) Restart(id uint64) {
 		}
 	}
 	c.boots[id]++
+	c.applied[id] = nil // a restarted node applies its log again
 	d := c.disks[id]
 	c.nodes[id] = c.factory(raft.Config{
 		ID:             id,
@@ -99,6 +109,55 @@ func (c *Cluster) Restart(id uint64) {
 
 // Crash stops a node. Only what it saved survives.
 func (c *Cluster) Crash(id uint64) { delete(c.nodes, id) }
+
+// Propose offers a command to a node and reports whether it accepted it.
+func (c *Cluster) Propose(id uint64, command string) bool {
+	n := c.nodes[id]
+	if n == nil {
+		return false
+	}
+	ok := n.Propose([]byte(command))
+	c.collect(id)
+	return ok
+}
+
+// Applied returns the commands a node has applied since its last boot, leaving
+// out empty entries such as a new leader's no-op.
+func (c *Cluster) Applied(id uint64) []string {
+	var out []string
+	for _, e := range c.applied[id] {
+		if len(e.Command) > 0 {
+			out = append(out, string(e.Command))
+		}
+	}
+	return out
+}
+
+// Err returns the first safety violation seen so far.
+func (c *Cluster) Err() error { return c.err }
+
+func (c *Cluster) fail(format string, args ...any) {
+	if c.err == nil {
+		c.err = fmt.Errorf("seed %d, tick %d: "+format,
+			append([]any{c.seed, c.now}, args...)...)
+	}
+}
+
+// apply checks that every node applies the same entries in the same order.
+func (c *Cluster) apply(id uint64, entries []raft.Entry) {
+	for _, e := range entries {
+		if want := uint64(len(c.applied[id]) + 1); e.Index != want {
+			c.fail("node %d applied index %d, expected %d", id, e.Index, want)
+			return
+		}
+		if first, ok := c.committed[e.Index]; !ok {
+			c.committed[e.Index] = e
+		} else if first.Term != e.Term || !bytes.Equal(first.Command, e.Command) {
+			c.fail("node %d applied a different entry at index %d", id, e.Index)
+		}
+		c.applied[id] = append(c.applied[id], e)
+	}
+}
 
 // Isolate cuts a node off from all others, in both directions.
 func (c *Cluster) Isolate(id uint64) { c.cut[id] = true }
@@ -147,10 +206,16 @@ func (c *Cluster) collect(id uint64) {
 		d.hard = *rd.HardState
 	}
 	if len(rd.Entries) > 0 {
-		keep := min(int(rd.Entries[0].Index)-1, len(d.log))
+		keep := int(rd.Entries[0].Index) - 1
+		if keep < 0 || keep > len(d.log) {
+			c.fail("node %d saved index %d after a log of %d", id, keep+1, len(d.log))
+			return
+		}
 		d.log = append(d.log[:keep:keep], rd.Entries...)
 	}
+	c.apply(id, rd.Committed)
 	for _, m := range rd.Messages {
+		m.Entries = slices.Clone(m.Entries) // a real network shares no memory
 		if c.rng.Float64() < c.DropRate {
 			continue
 		}
@@ -162,9 +227,8 @@ func (c *Cluster) collect(id uint64) {
 	if s.Role != raft.Leader {
 		return
 	}
-	if other, ok := c.leaders[s.Term]; ok && other != id && c.err == nil {
-		c.err = fmt.Errorf("seed %d, tick %d: nodes %d and %d both lead term %d",
-			c.seed, c.now, other, id, s.Term)
+	if other, ok := c.leaders[s.Term]; ok && other != id {
+		c.fail("nodes %d and %d both lead term %d", other, id, s.Term)
 	}
 	c.leaders[s.Term] = id
 }

@@ -58,8 +58,14 @@ func (r *Raft) campaign() {
 			To:   p,
 			Type: RequestVote,
 			Term: r.term,
+			LogIndex: r.lastIndex(),
+			LogTerm:  r.lastTerm(),
 		})
 	}
+}
+
+func (r *Raft) upToDate(index, term uint64) bool {
+	return term > r.lastTerm() || (term == r.lastTerm() && index >= r.lastIndex())
 }
 
 // Step handles one incoming message.
@@ -75,7 +81,7 @@ func (r *Raft) Step(m Message) {
 
 	switch m.Type {
 	case RequestVote:
-		grant := (m.Term == r.term) && (r.vote == None || r.vote == m.From)
+		grant := (m.Term == r.term) && (r.vote == None || r.vote == m.From) && r.upToDate(m.LogIndex, m.LogTerm)
 		if grant {
 			r.vote = m.From
 			r.ready.HardState = &HardState{Term: r.term, VotedFor: r.vote}
@@ -128,6 +134,20 @@ func (r *Raft) heartbeat() {
 			Term: r.term,
 		})
 	}
+}
+
+func (r *Raft) lastIndex() uint64 {
+	if len(r.log) == 0 {
+		return 0
+	}
+	return r.log[len(r.log)-1].Index
+}
+
+func (r *Raft) lastTerm() uint64 {
+	if len(r.log) == 0 {
+		return 0
+	}
+	return r.log[len(r.log)-1].Term
 }
 
 // Ready returns and clears the pending work.
