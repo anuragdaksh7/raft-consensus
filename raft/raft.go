@@ -29,9 +29,13 @@ func New(cfg Config) *Raft {
 
 // Tick advances logical time by one step.
 func (r *Raft) Tick() {
-	// TODO(step 1): followers and candidates count towards an election;
 	// leaders send heartbeats every HeartbeatTicks.
 	if r.role == Leader {
+		r.elapsed++
+		if r.elapsed >= r.cfg.HeartbeatTicks {
+			r.heartbeat()
+			r.elapsed = 0
+		}
 		return
 	}
 	r.elapsed++
@@ -60,11 +64,70 @@ func (r *Raft) campaign() {
 
 // Step handles one incoming message.
 func (r *Raft) Step(m Message) {
-	// TODO(step 1):
-	//  - a higher m.Term makes this node a follower in that term
-	//  - a lower m.Term is stale: reject it
-	//  - handle RequestVote (one vote per term, up-to-date log only)
-	//  - handle the vote responses and heartbeats
+	if m.Term > r.term {
+		r.term = m.Term
+		r.role = Follower
+		r.vote = None
+		r.lead = None
+		r.ready.HardState = &HardState{Term: r.term, VotedFor: r.vote}
+		r.votes = map[uint64]bool{}
+	}
+
+	switch m.Type {
+	case RequestVote:
+		grant := (m.Term == r.term) && (r.vote == None || r.vote == m.From)
+		if grant {
+			r.vote = m.From
+			r.ready.HardState = &HardState{Term: r.term, VotedFor: r.vote}
+			r.resetTimer()
+		}
+		r.ready.Messages = append(r.ready.Messages, Message{
+			From:    r.cfg.ID,
+			To:      m.From,
+			Type:    RequestVoteResponse,
+			Term:    r.term,
+			Success: grant,
+		})
+	case RequestVoteResponse:
+		if m.Term == r.term && m.Success && r.role == Candidate {
+			r.votes[m.From] = true
+			if len(r.votes) > (len(r.cfg.Peers)+1)/2 {
+				r.becomeLeader()
+			}
+		}
+	case AppendEntries:
+		if m.Term == r.term {
+			r.role = Follower
+			r.lead = m.From
+			r.resetTimer()
+		}
+		r.ready.Messages = append(r.ready.Messages, Message{
+			From:    r.cfg.ID,
+			To:      m.From,
+			Type:    AppendEntriesResponse,
+			Term:    r.term,
+			Success: m.Term == r.term,
+		})
+	}
+}
+
+func (r *Raft) becomeLeader() {
+	r.role = Leader
+	r.lead = r.cfg.ID
+	r.elapsed = 0
+	r.votes = map[uint64]bool{}
+	r.heartbeat()
+}
+
+func (r *Raft) heartbeat() {
+	for _, p := range r.cfg.Peers {
+		r.ready.Messages = append(r.ready.Messages, Message{
+			From: r.cfg.ID,
+			To:   p,
+			Type: AppendEntries,
+			Term: r.term,
+		})
+	}
 }
 
 // Ready returns and clears the pending work.
